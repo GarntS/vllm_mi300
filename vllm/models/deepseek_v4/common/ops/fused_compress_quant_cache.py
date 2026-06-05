@@ -11,7 +11,7 @@ Three specialized kernels:
   - _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn:
         head=128, MXFP4 (block=32), 4 ue8m0 bytes
 
-Additional cutedsl kernels:
+Optional NVIDIA CuTe DSL kernels:
   - _compress_kv_sparse_attn_cutedsl / _norm_rope_insert_sparse_attn_cutedsl:
         CuTe DSL split kernels for C128
   - _fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl:
@@ -27,14 +27,22 @@ and N_QUANT_BLOCKS ue8m0 bytes.
 
 from functools import cache
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import has_cutedsl
 
 from .fused_indexer_q import _fp32x2_to_fp4x2
 
 
 @cache
 def _get_sparse_attn_cutedsl_impls():
-    from .sparse_attn_compress_cutedsl import (
+    if not (current_platform.is_cuda() and has_cutedsl()):
+        raise RuntimeError(
+            "DeepSeek V4 CuTe DSL sparse-attention compressor kernels are "
+            "NVIDIA-only; use the Triton compressor path on non-CUDA platforms."
+        )
+
+    from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (
         _compress_kv_sparse_attn_cutedsl,
         _fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
         _norm_rope_insert_sparse_attn_cutedsl,
@@ -208,10 +216,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     inv_scales_col = tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
     x_scaled = quant_2d * inv_scales_col
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    if IS_FNUZ:
-        x_fp8 = x_clamped.to(tl.float8e4b8)
-    else:
-        x_fp8 = x_clamped.to(tl.float8e4nv)
+    x_fp8 = x_clamped.to(tl.float8e4b8) if IS_FNUZ else x_clamped.to(tl.float8e4nv)
     x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
     x_uint8_flat = tl.reshape(x_uint8, (TRITON_BLOCK_SIZE,))
 
@@ -424,10 +429,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
 
     x_scaled = result_bf16 * inv_scale
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    if IS_FNUZ:
-        x_fp8 = x_clamped.to(tl.float8e4b8)
-    else:
-        x_fp8 = x_clamped.to(tl.float8e4nv)
+    x_fp8 = x_clamped.to(tl.float8e4b8) if IS_FNUZ else x_clamped.to(tl.float8e4nv)
     x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
 
     tl.store(fp8_ptr + block, x_uint8, mask=mask)
